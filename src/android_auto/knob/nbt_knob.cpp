@@ -132,6 +132,7 @@
 #include "ctrl_sources.hpp"
 #include "bt_user.hpp"
 #include "touchpad.hpp"
+#include "map_freeze.hpp"
 #include "../nbt_devices.h"
 #define printf stamped
 
@@ -1705,26 +1706,24 @@ pthread_mutex_t g_scrMx = PTHREAD_MUTEX_INITIALIZER;
 // on our device, else the first). Under g_scrMx.
 unsigned g_scrAddr = 0, g_scrInst = 0, g_scr = 0, g_scrChanges = 0;
 bool g_scrAsk = true, g_scrKnown = false;
-// BMW's map viewer goes on loading the main map while nobody sees it, and older software draws it too: 26% of a CPU thread in
-// a 2014 F34, 5% with the map frozen (#408, BainHAMMER and zikson). The navigation's MapControl (FBlock DA/01) has
-// ViewEnable (201): 1 on screen, 0 not, 2 frozen. iDrive sends only 1 and 0, at a page change that needs another value than
-// the last status, so leaving our page needs nothing from us. Under g_scrMx.
-unsigned g_mapAddr = 0;
-int g_mapView = -1;       // its last status; -1: none, older software gives none before the map was first opened. Counts like 0
-bool g_mapAsk = true, g_mapLate = false;   // late: our 2 came after iDrive's 1, so a map on screen is frozen
+// BMW's map viewer goes on loading its maps while nobody sees them, and older software draws them too: 26% of a CPU thread in
+// a 2014 F34, 5% with both maps frozen (#408, BainHAMMER and zikson). When to freeze and wake them: map_freeze.hpp. The main
+// map and the split screen's, the navigation's MapControl DA/01 and DA/02. Under g_scrMx.
+mapfreeze::Map g_maps[2];
+const char* const kMapName[2] = { "main map", "split screen map" };
 void onScrInfo(uint32_t id, const uint8_t* p, uint32_t len, void*) {
     if (id != 0xC0000001u || len < 4) return;
     const uint32_t n = nbt::most::rdLe32(p);
     const unsigned me = g_selfDev;
-    unsigned addr = 0, inst = 0, map = 0;
+    unsigned addr = 0, inst = 0, map[2] = { 0, 0 };
     for (uint32_t i = 0; i < n && 4 + i * 4 + 4 <= len; ++i) {
         const unsigned a = nbt::most::rdLe16(p + 4 + i * 4), key = nbt::most::rdLe16(p + 6 + i * 4);
-        if (key == 0xDA01) map = a;
+        if (key == 0xDA01 || key == 0xDA02) map[key - 0xDA01] = a;
         if ((key >> 8) != 0xCF) continue;
         if (!addr || a == me) { addr = a; inst = key & 0xff; }
     }
     pthread_mutex_lock(&g_scrMx);
-    if (map && map != g_mapAddr) { g_mapAddr = map; g_mapView = -1; g_mapAsk = true; }
+    for (int i = 0; i < 2; ++i) g_maps[i].address(map[i]);
     if (addr && (addr != g_scrAddr || inst != g_scrInst)) { g_scrAddr = addr; g_scrInst = inst; g_scrAsk = true; }
     pthread_mutex_unlock(&g_scrMx);
 }
@@ -1762,50 +1761,45 @@ void screenIfNeeded(nbt::most::Client& most) {
            ok ? "sent" : "FAILED");
 }
 void onMapView(const nbt::most::View& m, void*) {
-    if (!m.len) return;
+    if (!m.len || m.inst < 1 || m.inst > 2) return;
+    mapfreeze::Map& map = g_maps[m.inst - 1];
     pthread_mutex_lock(&g_scrMx);
-    if (m.data[0] != g_mapView) printf("[Map] BMW's main map: %d, was %d\n", m.data[0], g_mapView);
-    if (m.data[0] == 2 && g_mapView == 1) g_mapLate = true;
-    g_mapView = m.data[0];
+    if (m.data[0] != map.view) printf("[Map] BMW's %s: %d, was %d\n", kMapName[m.inst - 1], m.data[0], map.view);
+    map.status(m.data[0]);
     pthread_mutex_unlock(&g_scrMx);
 }
-// main thread: the main map frozen 1 s after our page opens and after each 0 of iDrive's, every 10 s until its status says
-// 2 (the navigation loses a value that comes before it is ready). Never when it says 1: somebody sees that map.
+// main thread: BMW's maps frozen while our page is on screen
 void mapIfNeeded(nbt::most::Client& most) {
-    static bool sent = false;       // since our page opened: once even at 2, the map may be drawing again behind that status
-    static long long next = 0;
     const bool up = most.state() == nbt::most::kUp && g_selfDev, front = !flagHas("/fs/ram3/nbt-aa-hidden") && sessionRunning();
     const long long now = nowMs();
-    if (!front) { sent = false; next = now + 1000; }
-    pthread_mutex_lock(&g_scrMx);
-    if (!up) g_mapAsk = true;
-    const unsigned addr = up ? g_mapAddr : 0;
-    const bool ask = addr && g_mapAsk, late = addr && g_mapLate;
-    if (ask) g_mapAsk = false;
-    if (late) g_mapLate = false;
-    const int view = g_mapView;
-    pthread_mutex_unlock(&g_scrMx);
-    if (!addr) return;
-    nbt::most::Msg m;
-    m.txType = 0; m.varTag = 1; m.varVal = 0; m.hdrTag = 0xFFFFu;
-    m.dst = (uint16_t)addr; m.src = g_selfDev; m.fblock = 0xDA; m.inst = 0x01;
-    if (ask) {
-        m.fkt = 0x001; m.opType = 0x0;
-        const uint8_t reg[5] = { 0x01, (uint8_t)(g_selfDev >> 8), (uint8_t)g_selfDev, 0x02, 0x01 };
-        m.data.assign(reg, reg + 5);
-        most.send(m);
-        m.fkt = 0x201; m.opType = 0x1; m.data.clear();
-        most.send(m);
-        next = now + 1000;
+    for (int i = 0; i < 2; ++i) {
+        mapfreeze::Map& map = g_maps[i];
+        pthread_mutex_lock(&g_scrMx);
+        const bool ask = map.takeAsk(up, now), again = map.sent;
+        const mapfreeze::Action act = map.step(up, front, now);
+        const unsigned addr = map.addr;
+        const int view = map.view;
+        pthread_mutex_unlock(&g_scrMx);
+        if (!ask && act == mapfreeze::kNothing) continue;
+        nbt::most::Msg m;
+        m.txType = 0; m.varTag = 1; m.varVal = 0; m.hdrTag = 0xFFFFu;
+        m.dst = (uint16_t)addr; m.src = g_selfDev; m.fblock = 0xDA; m.inst = (uint8_t)(i + 1);
+        if (ask) {
+            m.fkt = 0x001; m.opType = 0x0;
+            const uint8_t reg[5] = { 0x01, (uint8_t)(g_selfDev >> 8), (uint8_t)g_selfDev, 0x02, 0x01 };
+            m.data.assign(reg, reg + 5);
+            most.send(m);
+            m.fkt = 0x201; m.opType = 0x1; m.data.clear();
+            most.send(m);
+        }
+        if (act == mapfreeze::kNothing) continue;
+        const bool wake = act == mapfreeze::kWake;
+        m.fkt = 0x201; m.opType = 0x0;
+        m.data.assign(1, wake ? 1 : 2);
+        const bool ok = most.send(m);
+        if (wake || !again) printf("[Map] %s BMW's %s at %04X, its status %d: %s\n", wake ? "waking" : "freezing", kMapName[i],
+                                   addr, view, ok ? "sent" : "FAILED");
     }
-    const bool freeze = front && now >= next && view != 1 && (view != 2 || !sent);
-    if (!late && !freeze) return;
-    m.fkt = 0x201; m.opType = 0x0;
-    m.data.assign(1, late ? 1 : 2);
-    const bool ok = most.send(m);
-    if (late || !sent) printf("[Map] %s BMW's main map at %04X, its status %d: %s\n", late ? "waking" : "freezing", addr, view,
-                              ok ? "sent" : "FAILED");
-    if (!late) { sent = true; next = now + 10000; }
 }
 // callback thread: a redirected key (see above); false = not redirected (no session)
 bool redirectKey(const char* key, unsigned aaKey) {
@@ -4818,7 +4812,7 @@ int main(int argc, char** argv) {
     if (!trace && (!most.addRoute(0xCF, nbt::most::kAny, nbt::most::kAny, nbt::most::kAny, &onScrStatus, NULL) ||
                    !most.setInfoTap(&onScrInfo, NULL)))
         printf("[Redirect] no room for iDrive's screen (HMIControl): the redirect goes without it\n");
-    if (!trace && !most.addRoute(0xDA, 0x01, 0x201, 0xC, &onMapView, NULL)) printf("[Map] no room for the map's status\n");
+    if (!trace && !most.addRoute(0xDA, nbt::most::kAny, 0x201, 0xC, &onMapView, NULL)) printf("[Map] no room for the maps' status\n");
     if (!most.start("NBTPROJ_KNOB")) return 3;
     printf("nbt_knob: observing the iDrive controller, forwarding to %s%s\n", g_fifo, seconds ? "" : " until SIGTERM");
     struct timespec t0, t;
